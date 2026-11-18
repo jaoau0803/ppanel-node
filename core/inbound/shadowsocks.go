@@ -76,6 +76,14 @@ func buildShadowsocks(nodeInfo *panel.NodeInfo, inbound *coreConf.InboundDetourC
 		}
 	}
 
+	// A plain Shadowsocks inbound has no stream settings at all, so the PROXY
+	// protocol switch needs a TCP stream to hang the sockopt on.
+	if nodeInfo.Protocol.AcceptProxyProtocol && inbound.StreamSetting == nil {
+		t := coreConf.TransportProtocol("tcp")
+		inbound.StreamSetting = &coreConf.StreamConfig{Network: &t}
+	}
+	applyAcceptProxyProtocol(nodeInfo, inbound.StreamSetting)
+
 	sets, err := json.Marshal(settings)
 	inbound.Settings = (*json.RawMessage)(&sets)
 	if err != nil {

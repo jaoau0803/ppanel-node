@@ -197,5 +197,23 @@ func buildTransportSetting(nodeInfo *panel.NodeInfo) (*coreConf.StreamConfig, er
 	default:
 		return nil, errors.New("the network type is not vail")
 	}
+	applyAcceptProxyProtocol(nodeInfo, stream)
 	return stream, nil
+}
+
+// applyAcceptProxyProtocol puts the PROXY protocol switch on the listener
+// itself. The transport-level fields above only reach tcp, ws and httpupgrade;
+// gRPC and XHTTP read it from sockopt alone, and the listener wraps every
+// TCP-family transport the same way.
+func applyAcceptProxyProtocol(nodeInfo *panel.NodeInfo, stream *coreConf.StreamConfig) {
+	if nodeInfo == nil || nodeInfo.Protocol == nil || !nodeInfo.Protocol.AcceptProxyProtocol {
+		return
+	}
+	if stream == nil {
+		return
+	}
+	if stream.SocketSettings == nil {
+		stream.SocketSettings = &coreConf.SocketConfig{}
+	}
+	stream.SocketSettings.AcceptProxyProtocol = true
 }
