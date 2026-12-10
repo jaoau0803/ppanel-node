@@ -117,3 +117,29 @@ func TestMalformedUserListDoesNotAdvanceETag(t *testing.T) {
 		t.Fatal("successful decode did not update ETag")
 	}
 }
+
+func TestResetUserListETagClearsIfNoneMatch(t *testing.T) {
+	var seenHeader string
+	server := httptest.NewTestServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		seenHeader = r.Header.Get("If-None-Match")
+		w.Header().Set("ETag", "v2")
+		fmt.Fprint(w, `{"code":200,"data":{"users":[]}}`)
+	}))
+	httpClient := server.Client()
+	client, err := NewNodeClient(&conf.NodeApiConfig{APIHost: server.URL, NodeType: "vless"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	client.Client.SetTransport(httpClient.Transport)
+	client.userEtag = "v1"
+	client.ResetUserListETag()
+	if client.userEtag != "" {
+		t.Fatalf("userEtag = %q, want empty", client.userEtag)
+	}
+	if _, err := client.GetUserList(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if seenHeader != "" {
+		t.Fatalf("If-None-Match = %q, want empty after ResetUserListETag", seenHeader)
+	}
+}

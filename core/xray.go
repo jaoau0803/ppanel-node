@@ -30,6 +30,22 @@ type AddUsersParams struct {
 	*panel.NodeInfo
 }
 
+type DelUsersParams struct {
+	Tag   string
+	Users []panel.UserInfo
+	*panel.NodeInfo
+}
+
+type UserSyncResult struct {
+	Added          int
+	Succeeded      []panel.UserInfo
+	BadCredentials []panel.UserInfo
+}
+
+type DelUsersResult struct {
+	Succeeded []panel.UserInfo
+}
+
 type XrayCore struct {
 	Config                      *conf.Conf
 	Client                      *panel.ServerClient

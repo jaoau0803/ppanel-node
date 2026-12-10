@@ -91,22 +91,33 @@ func (c *Controller) Start() error {
 		return err
 	}
 	if c.limiter == nil {
-		c.limiter = c.server.LimiterManager.Add(c.tag, c.userList, c.aliveMap, c.info.Type)
+		c.limiter = c.server.LimiterManager.Add(c.tag, nil, c.aliveMap, c.info.Type)
 		c.limiter.SetDeviceAdmission(c.apiClient.ClaimDevice)
 	}
 	if err := c.server.AddNodeConfig(c.inboundConfig); err != nil {
 		return err
 	}
 	c.started = true
-	added, err := c.server.AddUsers(&vCore.AddUsersParams{
+	addRes, err := c.server.AddUsers(&vCore.AddUsersParams{
 		Tag:      c.tag,
 		Users:    c.userList,
 		NodeInfo: c.info,
 	})
 	if err != nil {
-		return fmt.Errorf("add users error: %s", err)
+		logx.Node(c.tag).WithError(err).Error("启动添加用户失败")
+		c.apiClient.ResetUserListETag()
+	} else if len(addRes.Succeeded)+len(addRes.BadCredentials) < len(c.userList) {
+		c.apiClient.ResetUserListETag()
 	}
-	logx.Node(c.tag).WithField("user_added", added).Info("已添加新用户")
+	c.limiter.UpdateUser(c.tag, addRes.Succeeded, nil)
+	synced := make([]panel.UserInfo, 0, len(addRes.Succeeded)+len(addRes.BadCredentials))
+	synced = append(synced, addRes.Succeeded...)
+	synced = append(synced, addRes.BadCredentials...)
+	c.userList = synced
+	logx.Node(c.tag).WithFields(map[string]interface{}{
+		"user_added":   addRes.Added,
+		"user_skipped": len(addRes.BadCredentials),
+	}).Info("已添加新用户")
 	c.startTasks(c.info)
 	return nil
 }

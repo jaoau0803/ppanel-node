@@ -36,6 +36,13 @@ type AliveMap struct {
 	Alive map[int]int `json:"alive"`
 }
 
+func (c *NodeClient) ResetUserListETag() {
+	if c == nil {
+		return
+	}
+	c.userEtag = ""
+}
+
 func (c *NodeClient) GetUserList(ctx context.Context) ([]UserInfo, error) {
 	if c.UseProtobuf {
 		return c.getUserListProtobuf(ctx)

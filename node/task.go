@@ -83,36 +83,68 @@ func (c *Controller) userListMonitor(ctx context.Context) (err error) {
 		return nil
 	}
 	deleted, added := compareUserList(c.userList, newU)
+	var (
+		delRes       vCore.DelUsersResult
+		addRes       vCore.UserSyncResult
+		transientErr bool
+	)
 	if len(deleted) > 0 {
 		c.collectTraffic(0)
 		// have deleted users
-		err = c.server.DelUsers(deleted, c.tag, c.info)
-		if err != nil {
-			logx.Node(c.tag).WithError(err).Error("删除用户失败")
-			return nil
+		var delErr error
+		delRes, delErr = c.server.DelUsers(&vCore.DelUsersParams{
+			Tag:      c.tag,
+			Users:    deleted,
+			NodeInfo: c.info,
+		})
+		if delErr != nil {
+			transientErr = true
+			logx.Node(c.tag).WithError(delErr).Error("删除用户失败")
+		}
+		if len(delRes.Succeeded) < len(deleted) {
+			transientErr = true
+			failedDelIDs := failedDeletedUserIDs(deleted, delRes.Succeeded)
+			if len(failedDelIDs) > 0 && len(added) > 0 {
+				filtered := make([]panel.UserInfo, 0, len(added))
+				for _, user := range added {
+					if _, failed := failedDelIDs[user.Id]; failed {
+						continue
+					}
+					filtered = append(filtered, user)
+				}
+				added = filtered
+			}
 		}
 	}
 	if len(added) > 0 {
 		// have added users
-		_, err = c.server.AddUsers(&vCore.AddUsersParams{
+		var addErr error
+		addRes, addErr = c.server.AddUsers(&vCore.AddUsersParams{
 			Tag:      c.tag,
 			NodeInfo: c.info,
 			Users:    added,
 		})
-		if err != nil {
-			logx.Node(c.tag).WithError(err).Error("添加用户失败")
-			return nil
+		if addErr != nil {
+			transientErr = true
+			logx.Node(c.tag).WithError(addErr).Error("添加用户失败")
+		}
+		if len(addRes.Succeeded)+len(addRes.BadCredentials) < len(added) {
+			transientErr = true
 		}
 	}
-	if len(added) > 0 || len(deleted) > 0 {
-		// update Limiter
-		c.limiter.UpdateUser(c.tag, added, deleted)
+	if len(addRes.Succeeded) > 0 || len(delRes.Succeeded) > 0 {
+		// update Limiter incrementally with only succeeded users
+		c.limiter.UpdateUser(c.tag, addRes.Succeeded, delRes.Succeeded)
 	}
-	c.userList = newU
-	if len(added)+len(deleted) != 0 {
+	c.userList = mergeUserList(c.userList, delRes.Succeeded, addRes.Succeeded, addRes.BadCredentials)
+	if transientErr {
+		c.apiClient.ResetUserListETag()
+	}
+	if len(addRes.Succeeded)+len(delRes.Succeeded)+len(addRes.BadCredentials) != 0 {
 		logx.Node(c.tag).WithFields(map[string]interface{}{
-			"user_deleted": len(deleted),
-			"user_added":   len(added),
+			"user_deleted": len(delRes.Succeeded),
+			"user_added":   len(addRes.Succeeded),
+			"user_skipped": len(addRes.BadCredentials),
 		}).Info("用户列表已更新")
 	}
 	return nil
@@ -176,4 +208,38 @@ func compareUserList(old, new []panel.UserInfo) (deleted, added []panel.UserInfo
 	}
 
 	return deleted, added
+}
+
+func failedDeletedUserIDs(deleted, succeeded []panel.UserInfo) map[int]struct{} {
+	succeededCount := make(map[panel.UserInfo]int, len(succeeded))
+	for _, user := range succeeded {
+		succeededCount[user]++
+	}
+	failedIDs := make(map[int]struct{})
+	for _, user := range deleted {
+		if succeededCount[user] > 0 {
+			succeededCount[user]--
+			continue
+		}
+		failedIDs[user.Id] = struct{}{}
+	}
+	return failedIDs
+}
+
+func mergeUserList(old, deletedSucceeded, addedSucceeded, badCredentials []panel.UserInfo) []panel.UserInfo {
+	removeCount := make(map[panel.UserInfo]int, len(deletedSucceeded))
+	for _, user := range deletedSucceeded {
+		removeCount[user]++
+	}
+	merged := make([]panel.UserInfo, 0, max(len(old)-len(deletedSucceeded), 0)+len(addedSucceeded)+len(badCredentials))
+	for _, user := range old {
+		if removeCount[user] > 0 {
+			removeCount[user]--
+			continue
+		}
+		merged = append(merged, user)
+	}
+	merged = append(merged, addedSucceeded...)
+	merged = append(merged, badCredentials...)
+	return merged
 }

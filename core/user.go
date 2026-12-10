@@ -3,6 +3,7 @@ package core
 import (
 	"context"
 	"encoding/base64"
+	"errors"
 	"fmt"
 	"strings"
 	"time"
@@ -10,6 +11,7 @@ import (
 	"github.com/perfect-panel/ppanel-node/api/panel"
 	"github.com/perfect-panel/ppanel-node/common/counter"
 	"github.com/perfect-panel/ppanel-node/common/format"
+	"github.com/perfect-panel/ppanel-node/common/logx"
 	"github.com/perfect-panel/ppanel-node/core/app/dispatcher"
 	"github.com/perfect-panel/ppanel-node/core/protocol/nowhere"
 	"github.com/xtls/xray-core/common/protocol"
@@ -43,51 +45,95 @@ func (v *XrayCore) GetUserManager(tag string) (proxy.UserManager, error) {
 	return userManager, nil
 }
 
-func (vc *XrayCore) DelUsers(users []panel.UserInfo, tag string, _ *panel.NodeInfo) error {
-	userManager, err := vc.GetUserManager(tag)
-	if err != nil {
-		return fmt.Errorf("get user manager error: %s", err)
+func (vc *XrayCore) DelUsers(p *DelUsersParams) (res DelUsersResult, err error) {
+	if p == nil {
+		return res, fmt.Errorf("missing delete users parameters")
 	}
-	var user string
+	if len(p.Users) == 0 {
+		return res, nil
+	}
+	userManager, err := vc.GetUserManager(p.Tag)
+	if err != nil {
+		return res, fmt.Errorf("get user manager error: %s", err)
+	}
 	vc.users.mapLock.Lock()
 	defer vc.users.mapLock.Unlock()
-	batch, batched := userManager.(interface {
+
+	toRemove := make([]panel.UserInfo, 0, len(p.Users))
+	toRemoveEmails := make([]string, 0, len(p.Users))
+	for _, u := range p.Users {
+		email := format.UserTag(p.Tag, u.Uuid)
+		if _, exists := vc.users.uidMap[email]; !exists {
+			vc.cleanupDeletedUser(p.Tag, email)
+			res.Succeeded = append(res.Succeeded, u)
+			continue
+		}
+		toRemove = append(toRemove, u)
+		toRemoveEmails = append(toRemoveEmails, email)
+	}
+	if len(toRemove) == 0 {
+		return res, nil
+	}
+
+	if batch, batched := userManager.(interface {
 		RemoveUsers(context.Context, []string) error
-	})
-	if batched {
-		emails := make([]string, len(users))
-		for i := range users {
-			emails[i] = format.UserTag(tag, users[i].Uuid)
-		}
+	}); batched {
 		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-		err = batch.RemoveUsers(ctx, emails)
+		batchErr := batch.RemoveUsers(ctx, toRemoveEmails)
 		cancel()
-		if err != nil {
-			return err
-		}
-	}
-	for i := range users {
-		user = format.UserTag(tag, users[i].Uuid)
-		if !batched {
-			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-			err = userManager.RemoveUser(ctx, user)
-			cancel()
-			if err != nil {
-				return err
+		if batchErr == nil {
+			for i, u := range toRemove {
+				email := toRemoveEmails[i]
+				delete(vc.users.uidMap, email)
+				vc.cleanupDeletedUser(p.Tag, email)
+				res.Succeeded = append(res.Succeeded, u)
 			}
+			return res, nil
 		}
-		delete(vc.users.uidMap, user)
-		if v, ok := vc.dispatcher.Counter.Load(tag); ok {
-			tc := v.(*counter.TrafficCounter)
-			tc.Delete(user)
-		}
-		if v, ok := vc.dispatcher.LinkManagers.Load(user); ok {
-			lm := v.(*dispatcher.LinkManager)
-			lm.CloseAll()
-			vc.dispatcher.LinkManagers.Delete(user)
-		}
+		logx.Node(p.Tag).WithError(batchErr).Error("批量删除用户失败，回退逐条删除")
 	}
-	return nil
+
+	var errs []error
+	for i, u := range toRemove {
+		email := toRemoveEmails[i]
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		remErr := userManager.RemoveUser(ctx, email)
+		cancel()
+		if remErr != nil && !isUserNotFoundError(remErr) {
+			logx.Node(p.Tag).WithFields(map[string]interface{}{
+				"uid": u.Id,
+			}).WithError(remErr).Error("删除用户失败")
+			errs = append(errs, remErr)
+			continue
+		}
+		delete(vc.users.uidMap, email)
+		vc.cleanupDeletedUser(p.Tag, email)
+		res.Succeeded = append(res.Succeeded, u)
+	}
+	return res, errors.Join(errs...)
+}
+
+func (vc *XrayCore) cleanupDeletedUser(tag, email string) {
+	if vc.dispatcher == nil {
+		return
+	}
+	if v, ok := vc.dispatcher.Counter.Load(tag); ok {
+		tc := v.(*counter.TrafficCounter)
+		tc.Delete(email)
+	}
+	if v, ok := vc.dispatcher.LinkManagers.Load(email); ok {
+		lm := v.(*dispatcher.LinkManager)
+		lm.CloseAll()
+		vc.dispatcher.LinkManagers.Delete(email)
+	}
+}
+
+func isUserNotFoundError(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "not found") || strings.Contains(msg, "does not exist") || strings.Contains(msg, "not exist")
 }
 
 func (vc *XrayCore) GetUserTrafficSlice(tag string, mintraffic int) ([]panel.UserTraffic, error) {
@@ -124,82 +170,138 @@ func (vc *XrayCore) GetUserTrafficSlice(tag string, mintraffic int) ([]panel.Use
 	return nil, nil
 }
 
-func (v *XrayCore) AddUsers(p *AddUsersParams) (added int, err error) {
+func (v *XrayCore) AddUsers(p *AddUsersParams) (res UserSyncResult, err error) {
+	if p == nil || p.NodeInfo == nil {
+		return res, fmt.Errorf("missing add users parameters")
+	}
 	v.users.mapLock.Lock()
 	defer v.users.mapLock.Unlock()
-	var users []*protocol.User
+	var (
+		users        []*protocol.User
+		matchedUsers []panel.UserInfo
+		bad          []panel.UserInfo
+	)
 	switch p.NodeInfo.Type {
 	case "vmess":
-		users = buildVmessUsers(p.Tag, p.Users)
+		users, matchedUsers, bad = buildVmessUsers(p.Tag, p.Users)
 	case "vless":
-		users = buildVlessUsers(p.Tag, p.Users, p.Protocol.Flow)
-	case "trojan":
-		users = buildTrojanUsers(p.Tag, p.Users)
-	case "shadowsocks":
-		users = buildSSUsers(p.Tag,
-			p.Users,
-			p.Protocol.Cipher,
-			p.Protocol.ServerKey)
-	case "hysteria2", "hysteria":
-		users = buildHysteria2Users(p.Tag, p.Users)
-	case "tuic":
-		users = buildTuicUsers(p.Tag, p.Users)
-	case "anytls":
-		users = buildAnyTLSUsers(p.Tag, p.Users)
-	case "nowhere":
-		for _, user := range p.Users {
-			if user.Id <= 0 {
-				return 0, fmt.Errorf("nowhere: invalid subscription ID %d", user.Id)
-			}
-			users = append(users, &protocol.User{Level: 0, Email: format.UserTag(p.Tag, user.Uuid), Account: serial.ToTypedMessage(&nowhere.Account{Key: user.Uuid})})
+		var flow string
+		if p.Protocol != nil {
+			flow = p.Protocol.Flow
 		}
+		users, matchedUsers, bad = buildVlessUsers(p.Tag, p.Users, flow)
+	case "trojan":
+		users, matchedUsers, bad = buildTrojanUsers(p.Tag, p.Users)
+	case "shadowsocks":
+		var cipher, serverKey string
+		if p.Protocol != nil {
+			cipher = p.Protocol.Cipher
+			serverKey = p.Protocol.ServerKey
+		}
+		users, matchedUsers, bad = buildSSUsers(p.Tag, p.Users, cipher, serverKey)
+	case "hysteria2", "hysteria":
+		users, matchedUsers, bad = buildHysteria2Users(p.Tag, p.Users)
+	case "tuic":
+		users, matchedUsers, bad = buildTuicUsers(p.Tag, p.Users)
+	case "anytls":
+		users, matchedUsers, bad = buildAnyTLSUsers(p.Tag, p.Users)
+	case "nowhere":
+		users, matchedUsers, bad = buildNowhereUsers(p.Tag, p.Users)
 	default:
-		return 0, fmt.Errorf("unsupported node type: %s", p.NodeInfo.Type)
+		return res, fmt.Errorf("unsupported node type: %s", p.NodeInfo.Type)
 	}
+	if len(bad) > 0 {
+		res.BadCredentials = append(res.BadCredentials, bad...)
+	}
+
 	man, err := v.GetUserManager(p.Tag)
 	if err != nil {
-		return 0, fmt.Errorf("get user manager error: %s", err)
+		return res, fmt.Errorf("get user manager error: %s", err)
 	}
+
 	parsed := make([]*protocol.MemoryUser, 0, len(users))
-	for _, u := range users {
-		mUser, err := u.ToMemoryUser()
-		if err != nil {
-			return 0, err
+	parsedUsers := make([]panel.UserInfo, 0, len(users))
+	for i, u := range users {
+		mUser, parseErr := u.ToMemoryUser()
+		if parseErr != nil {
+			logx.Node(p.Tag).WithFields(map[string]interface{}{
+				"uid": matchedUsers[i].Id,
+			}).WithError(parseErr).Error("跳过无效用户凭据")
+			res.BadCredentials = append(res.BadCredentials, matchedUsers[i])
+			continue
 		}
 		parsed = append(parsed, mUser)
+		parsedUsers = append(parsedUsers, matchedUsers[i])
 	}
+	if len(parsed) == 0 {
+		return res, nil
+	}
+
 	if batch, ok := man.(interface {
 		AddUsers(context.Context, []*protocol.MemoryUser) error
 	}); ok {
 		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-		err = batch.AddUsers(ctx, parsed)
+		batchErr := batch.AddUsers(ctx, parsed)
 		cancel()
-		if err != nil {
-			return 0, err
+		if batchErr == nil {
+			for i, user := range parsed {
+				v.users.uidMap[user.Email] = parsedUsers[i].Id
+			}
+			res.Succeeded = append(res.Succeeded, parsedUsers...)
+			res.Added = len(res.Succeeded)
+			return res, nil
 		}
-		for i, user := range parsed {
-			v.users.uidMap[user.Email] = p.Users[i].Id
-		}
-		return len(parsed), nil
+		logx.Node(p.Tag).WithError(batchErr).Error("批量添加用户失败，回退逐条添加")
 	}
+
+	var errs []error
 	for i, mUser := range parsed {
 		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-		err = man.AddUser(ctx, mUser)
+		addErr := man.AddUser(ctx, mUser)
 		cancel()
-		if err != nil {
-			return 0, err
+		if addErr != nil {
+			logx.Node(p.Tag).WithFields(map[string]interface{}{
+				"uid": parsedUsers[i].Id,
+			}).WithError(addErr).Error("添加用户失败")
+			errs = append(errs, addErr)
+			continue
 		}
-		v.users.uidMap[mUser.Email] = p.Users[i].Id
+		v.users.uidMap[mUser.Email] = parsedUsers[i].Id
+		res.Succeeded = append(res.Succeeded, parsedUsers[i])
 	}
-	return len(users), nil
+	res.Added = len(res.Succeeded)
+	return res, errors.Join(errs...)
 }
 
-func buildVmessUsers(tag string, userInfo []panel.UserInfo) (users []*protocol.User) {
-	users = make([]*protocol.User, len(userInfo))
-	for i, user := range userInfo {
-		users[i] = buildVmessUser(tag, &user)
+func buildNowhereUsers(tag string, userInfo []panel.UserInfo) (users []*protocol.User, matchedUsers []panel.UserInfo, bad []panel.UserInfo) {
+	users = make([]*protocol.User, 0, len(userInfo))
+	matchedUsers = make([]panel.UserInfo, 0, len(userInfo))
+	for i := range userInfo {
+		if userInfo[i].Id <= 0 {
+			logx.Node(tag).WithFields(map[string]interface{}{
+				"uid": userInfo[i].Id,
+			}).Error("跳过无效 nowhere 用户凭据: 非法订阅 ID")
+			bad = append(bad, userInfo[i])
+			continue
+		}
+		users = append(users, &protocol.User{
+			Level:   0,
+			Email:   format.UserTag(tag, userInfo[i].Uuid),
+			Account: serial.ToTypedMessage(&nowhere.Account{Key: userInfo[i].Uuid}),
+		})
+		matchedUsers = append(matchedUsers, userInfo[i])
 	}
-	return users
+	return users, matchedUsers, bad
+}
+
+func buildVmessUsers(tag string, userInfo []panel.UserInfo) (users []*protocol.User, matchedUsers []panel.UserInfo, bad []panel.UserInfo) {
+	users = make([]*protocol.User, len(userInfo))
+	matchedUsers = make([]panel.UserInfo, len(userInfo))
+	for i := range userInfo {
+		users[i] = buildVmessUser(tag, &userInfo[i])
+		matchedUsers[i] = userInfo[i]
+	}
+	return users, matchedUsers, nil
 }
 
 func buildVmessUser(tag string, userInfo *panel.UserInfo) (user *protocol.User) {
@@ -214,12 +316,14 @@ func buildVmessUser(tag string, userInfo *panel.UserInfo) (user *protocol.User) 
 	}
 }
 
-func buildVlessUsers(tag string, userInfo []panel.UserInfo, flow string) (users []*protocol.User) {
+func buildVlessUsers(tag string, userInfo []panel.UserInfo, flow string) (users []*protocol.User, matchedUsers []panel.UserInfo, bad []panel.UserInfo) {
 	users = make([]*protocol.User, len(userInfo))
+	matchedUsers = make([]panel.UserInfo, len(userInfo))
 	for i := range userInfo {
-		users[i] = buildVlessUser(tag, &(userInfo)[i], flow)
+		users[i] = buildVlessUser(tag, &userInfo[i], flow)
+		matchedUsers[i] = userInfo[i]
 	}
-	return users
+	return users, matchedUsers, nil
 }
 
 func buildVlessUser(tag string, userInfo *panel.UserInfo, flow string) (user *protocol.User) {
@@ -234,12 +338,14 @@ func buildVlessUser(tag string, userInfo *panel.UserInfo, flow string) (user *pr
 	}
 }
 
-func buildTrojanUsers(tag string, userInfo []panel.UserInfo) (users []*protocol.User) {
+func buildTrojanUsers(tag string, userInfo []panel.UserInfo) (users []*protocol.User, matchedUsers []panel.UserInfo, bad []panel.UserInfo) {
 	users = make([]*protocol.User, len(userInfo))
+	matchedUsers = make([]panel.UserInfo, len(userInfo))
 	for i := range userInfo {
-		users[i] = buildTrojanUser(tag, &(userInfo)[i])
+		users[i] = buildTrojanUser(tag, &userInfo[i])
+		matchedUsers[i] = userInfo[i]
 	}
-	return users
+	return users, matchedUsers, nil
 }
 
 func buildTrojanUser(tag string, userInfo *panel.UserInfo) (user *protocol.User) {
@@ -253,16 +359,26 @@ func buildTrojanUser(tag string, userInfo *panel.UserInfo) (user *protocol.User)
 	}
 }
 
-func buildSSUsers(tag string, userInfo []panel.UserInfo, cypher string, serverKey string) (users []*protocol.User) {
-	users = make([]*protocol.User, len(userInfo))
+func buildSSUsers(tag string, userInfo []panel.UserInfo, cypher string, serverKey string) (users []*protocol.User, matchedUsers []panel.UserInfo, bad []panel.UserInfo) {
+	users = make([]*protocol.User, 0, len(userInfo))
+	matchedUsers = make([]panel.UserInfo, 0, len(userInfo))
 	for i := range userInfo {
-		users[i] = buildSSUser(tag, &userInfo[i], cypher, serverKey)
+		u, err := buildSSUser(tag, &userInfo[i], cypher, serverKey)
+		if err != nil {
+			logx.Node(tag).WithFields(map[string]interface{}{
+				"uid": userInfo[i].Id,
+			}).WithError(err).Error("跳过无效 Shadowsocks 用户凭据")
+			bad = append(bad, userInfo[i])
+			continue
+		}
+		users = append(users, u)
+		matchedUsers = append(matchedUsers, userInfo[i])
 	}
-	return users
+	return users, matchedUsers, bad
 }
 
-func buildSSUser(tag string, userInfo *panel.UserInfo, cypher string, serverKey string) (user *protocol.User) {
-	if !strings.Contains(cypher, "2022") {
+func buildSSUser(tag string, userInfo *panel.UserInfo, cypher string, serverKey string) (*protocol.User, error) {
+	if !strings.Contains(strings.ToLower(cypher), "2022") {
 		ssAccount := &shadowsocks.Account{
 			Password:   userInfo.Uuid,
 			CipherType: getCipherFromString(cypher),
@@ -271,26 +387,28 @@ func buildSSUser(tag string, userInfo *panel.UserInfo, cypher string, serverKey 
 			Level:   0,
 			Email:   format.UserTag(tag, userInfo.Uuid),
 			Account: serial.ToTypedMessage(ssAccount),
-		}
-	} else {
-		var keyLength int
-		switch cypher {
-		case "2022-blake3-aes-128-gcm":
-			keyLength = 16
-		case "2022-blake3-aes-256-gcm":
-			keyLength = 32
-		case "2022-blake3-chacha20-poly1305":
-			keyLength = 32
-		}
-		ssAccount := &shadowsocks_2022.Account{
-			Key: base64.StdEncoding.EncodeToString([]byte(userInfo.Uuid[:keyLength])),
-		}
-		return &protocol.User{
-			Level:   0,
-			Email:   format.UserTag(tag, userInfo.Uuid),
-			Account: serial.ToTypedMessage(ssAccount),
-		}
+		}, nil
 	}
+	var keyLength int
+	switch strings.ToLower(strings.TrimSpace(cypher)) {
+	case "2022-blake3-aes-128-gcm":
+		keyLength = 16
+	case "2022-blake3-aes-256-gcm":
+		keyLength = 32
+	case "2022-blake3-chacha20-poly1305":
+		keyLength = 32
+	}
+	if !(keyLength > 0 && len(userInfo.Uuid) >= keyLength) {
+		return nil, fmt.Errorf("shadowsocks 2022: invalid key length %d for cipher %q (uuid len %d)", keyLength, cypher, len(userInfo.Uuid))
+	}
+	ssAccount := &shadowsocks_2022.Account{
+		Key: base64.StdEncoding.EncodeToString([]byte(userInfo.Uuid[:keyLength])),
+	}
+	return &protocol.User{
+		Level:   0,
+		Email:   format.UserTag(tag, userInfo.Uuid),
+		Account: serial.ToTypedMessage(ssAccount),
+	}, nil
 }
 
 func getCipherFromString(c string) shadowsocks.CipherType {
@@ -308,12 +426,14 @@ func getCipherFromString(c string) shadowsocks.CipherType {
 	}
 }
 
-func buildHysteria2Users(tag string, userInfo []panel.UserInfo) (users []*protocol.User) {
+func buildHysteria2Users(tag string, userInfo []panel.UserInfo) (users []*protocol.User, matchedUsers []panel.UserInfo, bad []panel.UserInfo) {
 	users = make([]*protocol.User, len(userInfo))
+	matchedUsers = make([]panel.UserInfo, len(userInfo))
 	for i := range userInfo {
 		users[i] = buildHysteria2User(tag, &userInfo[i])
+		matchedUsers[i] = userInfo[i]
 	}
-	return users
+	return users, matchedUsers, nil
 }
 
 func buildHysteria2User(tag string, userInfo *panel.UserInfo) (user *protocol.User) {
@@ -327,12 +447,14 @@ func buildHysteria2User(tag string, userInfo *panel.UserInfo) (user *protocol.Us
 	}
 }
 
-func buildTuicUsers(tag string, userInfo []panel.UserInfo) (users []*protocol.User) {
+func buildTuicUsers(tag string, userInfo []panel.UserInfo) (users []*protocol.User, matchedUsers []panel.UserInfo, bad []panel.UserInfo) {
 	users = make([]*protocol.User, len(userInfo))
+	matchedUsers = make([]panel.UserInfo, len(userInfo))
 	for i := range userInfo {
 		users[i] = buildTuicUser(tag, &userInfo[i])
+		matchedUsers[i] = userInfo[i]
 	}
-	return users
+	return users, matchedUsers, nil
 }
 
 func buildTuicUser(tag string, userInfo *panel.UserInfo) (user *protocol.User) {
@@ -347,12 +469,14 @@ func buildTuicUser(tag string, userInfo *panel.UserInfo) (user *protocol.User) {
 	}
 }
 
-func buildAnyTLSUsers(tag string, userInfo []panel.UserInfo) (users []*protocol.User) {
+func buildAnyTLSUsers(tag string, userInfo []panel.UserInfo) (users []*protocol.User, matchedUsers []panel.UserInfo, bad []panel.UserInfo) {
 	users = make([]*protocol.User, len(userInfo))
+	matchedUsers = make([]panel.UserInfo, len(userInfo))
 	for i := range userInfo {
 		users[i] = buildAnyTLSUser(tag, &userInfo[i])
+		matchedUsers[i] = userInfo[i]
 	}
-	return users
+	return users, matchedUsers, nil
 }
 
 func buildAnyTLSUser(tag string, userInfo *panel.UserInfo) (user *protocol.User) {

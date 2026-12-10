@@ -282,7 +282,7 @@ func TestUpgradedProtocolsRelayAndTrackUsers(t *testing.T) {
 				t.Fatalf("online = %+v", online)
 			}
 			conn.Close()
-			if err := server.DelUsers([]panel.UserInfo{user}, "protocol-test", info); err != nil {
+			if _, err := server.DelUsers(&DelUsersParams{Tag: "protocol-test", Users: []panel.UserInfo{user}, NodeInfo: info}); err != nil {
 				t.Fatal(err)
 			}
 			manager, _ := server.GetUserManager("protocol-test")

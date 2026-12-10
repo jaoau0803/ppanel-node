@@ -26,6 +26,7 @@ import (
 	M "github.com/sagernet/sing/common/metadata"
 	"github.com/xtls/xray-core/app/proxyman"
 	xnet "github.com/xtls/xray-core/common/net"
+	"github.com/xtls/xray-core/common/protocol"
 	"github.com/xtls/xray-core/common/serial"
 	xray "github.com/xtls/xray-core/core"
 	"github.com/xtls/xray-core/proxy"
@@ -69,8 +70,8 @@ func newNowhereTestCore(t *testing.T, morph bool) (*XrayCore, *adapter.Handler, 
 	if err := c.AddNodeConfig(config); err != nil {
 		t.Fatal(err)
 	}
-	if n, err := c.AddUsers(&AddUsersParams{Tag: nowhereTestTag, NodeInfo: info, Users: []panel.UserInfo{user}}); err != nil || n != 1 {
-		t.Fatalf("add users: %d %v", n, err)
+	if res, err := c.AddUsers(&AddUsersParams{Tag: nowhereTestTag, NodeInfo: info, Users: []panel.UserInfo{user}}); err != nil || res.Added != 1 {
+		t.Fatalf("add users: %+v %v", res, err)
 	}
 	h, err := c.ihm.GetHandler(t.Context(), nowhereTestTag)
 	if err != nil {
@@ -310,7 +311,7 @@ func TestNowhereRevocationClosesCarriers(t *testing.T) {
 	if code, err := nw.ReadSetupResult(conn); err != nil || code != nw.SetupReady {
 		t.Fatalf("setup: %d %v", code, err)
 	}
-	if err := c.DelUsers([]panel.UserInfo{user}, nowhereTestTag, info); err != nil {
+	if _, err := c.DelUsers(&DelUsersParams{Tag: nowhereTestTag, Users: []panel.UserInfo{user}, NodeInfo: info}); err != nil {
 		t.Fatal(err)
 	}
 	_ = conn.SetReadDeadline(time.Now().Add(time.Second))
@@ -329,23 +330,42 @@ func TestNowhereBatchUserPublicationIsAtomic(t *testing.T) {
 	for i := range users {
 		users[i] = panel.UserInfo{Id: 100 + i, Uuid: fmt.Sprintf("%032x", i+100)}
 	}
-	if n, err := c.AddUsers(&AddUsersParams{Tag: nowhereTestTag, NodeInfo: info, Users: users}); err != nil || n != len(users) {
-		t.Fatalf("batch users: %d %v", n, err)
+	if res, err := c.AddUsers(&AddUsersParams{Tag: nowhereTestTag, NodeInfo: info, Users: users}); err != nil || res.Added != len(users) {
+		t.Fatalf("batch users: %+v %v", res, err)
 	}
 	if got := h.GetUsersCount(t.Context()); got != 1001 {
 		t.Fatalf("users=%d", got)
 	}
-	bad := []panel.UserInfo{{Id: 9999, Uuid: fmt.Sprintf("%032x", 9999)}, {Id: 10000, Uuid: "not-a-key"}}
-	if _, err := c.AddUsers(&AddUsersParams{Tag: nowhereTestTag, NodeInfo: info, Users: bad}); err == nil {
-		t.Fatal("invalid credential batch accepted")
+	// Direct handler batch publication remains atomic when given an invalid MemoryUser.
+	validMem, err := (&protocol.User{
+		Email:   nowhereTestTag + "|" + fmt.Sprintf("%032x", 9998),
+		Account: serial.ToTypedMessage(&adapter.Account{Key: fmt.Sprintf("%032x", 9998)}),
+	}).ToMemoryUser()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := h.AddUsers(t.Context(), []*protocol.MemoryUser{validMem, {Email: nowhereTestTag + "|bad", Account: nil}}); err == nil {
+		t.Fatal("invalid handler credential batch accepted")
 	}
 	if h.GetUsersCount(t.Context()) != 1001 {
-		t.Fatal("failed batch partially published")
+		t.Fatal("failed handler batch partially published")
 	}
-	if _, err := c.AddUsers(&AddUsersParams{Tag: nowhereTestTag, NodeInfo: info, Users: []panel.UserInfo{{Id: 0, Uuid: fmt.Sprintf("%032x", 99999)}}}); err == nil {
-		t.Fatal("credential without a billable subscription ID accepted")
+	// XrayCore.AddUsers isolates bad credentials while publishing valid peers.
+	mixed := []panel.UserInfo{{Id: 9999, Uuid: fmt.Sprintf("%032x", 9999)}, {Id: 10000, Uuid: "not-a-key"}}
+	if res, err := c.AddUsers(&AddUsersParams{Tag: nowhereTestTag, NodeInfo: info, Users: mixed}); err != nil || res.Added != 1 || len(res.BadCredentials) != 1 || res.BadCredentials[0].Id != 10000 {
+		t.Fatalf("mixed credential batch: res=%+v err=%v", res, err)
 	}
-	if err := c.DelUsers(users, nowhereTestTag, info); err != nil {
+	if h.GetUsersCount(t.Context()) != 1002 {
+		t.Fatalf("users=%d, want 1002", h.GetUsersCount(t.Context()))
+	}
+	if res, err := c.AddUsers(&AddUsersParams{Tag: nowhereTestTag, NodeInfo: info, Users: []panel.UserInfo{{Id: 0, Uuid: fmt.Sprintf("%032x", 99999)}}}); err != nil || res.Added != 0 || len(res.BadCredentials) != 1 {
+		t.Fatalf("credential without billable subscription ID: res=%+v err=%v", res, err)
+	}
+	if h.GetUsersCount(t.Context()) != 1002 {
+		t.Fatalf("unbillable credential was published: users=%d", h.GetUsersCount(t.Context()))
+	}
+	toDelete := append(append([]panel.UserInfo{}, users...), mixed[0])
+	if _, err := c.DelUsers(&DelUsersParams{Tag: nowhereTestTag, Users: toDelete, NodeInfo: info}); err != nil {
 		t.Fatal(err)
 	}
 	if h.GetUsersCount(t.Context()) != 1 {
@@ -413,7 +433,7 @@ func TestNowhereUploadUsesSubscriptionSpeedLimit(t *testing.T) {
 	}
 	// A TCP FIN can follow already-buffered payload. Explicit revocation must
 	// instead interrupt the shared rate wait immediately, without draining it.
-	if err := c.DelUsers([]panel.UserInfo{user}, nowhereTestTag, info); err != nil {
+	if _, err := c.DelUsers(&DelUsersParams{Tag: nowhereTestTag, Users: []panel.UserInfo{user}, NodeInfo: info}); err != nil {
 		t.Fatal(err)
 	}
 	_ = conn.Close()
